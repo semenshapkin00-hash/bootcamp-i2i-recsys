@@ -31,7 +31,7 @@ def run(data, output, validate, days_back=1, training=False):
             FROM history WHERE event_time_offset_us < {cutoff}""")
         if validate:
             # One recent view per buyer/category/region. Sample by buyer before examining labels.
-            sample_tenths = 5 if training else 1
+            sample_tenths = 1
             db.execute(f"""CREATE TABLE raw AS SELECT
                 concat('r_',user_id,'_',item_id) request_id, user_id, item_id anchor_item_id,
                 event_time_offset_us anchor_view_offset_us FROM past

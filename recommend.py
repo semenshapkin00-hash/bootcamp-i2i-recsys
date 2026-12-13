@@ -10,6 +10,34 @@ import duckdb
 DAY = 86_400_000_000
 
 
+def record_candidates(db):
+    """Measure retrieval before CatBoost without pruning the pool used for ranking."""
+    db.execute("""INSERT INTO retrieval
+        SELECT request_id, item_id, row_number() OVER (
+            PARTITION BY request_id
+            ORDER BY known DESC, (edge + seed_support + seed_count + location + pop) DESC, item_id
+        ) AS pos
+        FROM scores_batch
+        QUALIFY pos <= 100""")
+
+
+def report_metrics(db):
+    # Start with every target, so missed items and requests with zero hits count.
+    metrics = db.sql("""WITH per_request AS (
+        SELECT l.request_id, count(*) AS n, count(c.pos) AS retrieved, count(r.pos) AS ranked_hits,
+            sum(CASE WHEN r.pos <= 10 THEN 1/log2(1+r.pos) ELSE 0 END) AS dcg
+        FROM labels l
+        LEFT JOIN retrieval c USING (request_id, item_id)
+        LEFT JOIN ranked r USING (request_id, item_id)
+        GROUP BY l.request_id)
+        SELECT count(*) AS queries_with_targets,
+            avg(retrieved/n) AS candidate_recall100,
+            avg(ranked_hits/n) AS ranked_recall100,
+            avg(dcg/(SELECT sum(1/log2(1+i)) FROM range(1,least(n,10)+1) x(i))) AS ndcg10
+        FROM per_request""")
+    print(dict(zip(metrics.columns, metrics.fetchall()[0])))
+
+
 def run(data, output, validate, days_back=1, training=False):
     if not training:
         models = []
@@ -97,6 +125,8 @@ def run(data, output, validate, days_back=1, training=False):
             SELECT * FROM edges
             QUALIFY row_number() OVER (PARTITION BY item_id ORDER BY strength DESC,candidate)<=100""")
         db.execute("CREATE TABLE ranked(request_id VARCHAR,item_id BIGINT,pos BIGINT)")
+        if validate and not training:
+            db.execute("CREATE TABLE retrieval AS FROM ranked LIMIT 0")
         batches = 32 if validate else 96
         for batch in range(batches):
             db.execute(f"""CREATE OR REPLACE TEMP TABLE q AS SELECT * FROM queries
@@ -140,6 +170,8 @@ def run(data, output, validate, days_back=1, training=False):
                 db.execute("""INSERT INTO examples SELECT s.*, (l.item_id IS NOT NULL)::INT
                     FROM scores_batch s LEFT JOIN labels l USING(request_id,item_id)""")
             else:
+                if validate:
+                    record_candidates(db)
                 # Keep identifiers in DuckDB. Only numeric features cross into the ranker.
                 features = db.table("scores_batch").order("rowid").select(*models[0][1].feature_names_).df()
                 if features.empty:
@@ -161,12 +193,7 @@ def run(data, output, validate, days_back=1, training=False):
             db.close()
             return
         if validate:
-            print(db.sql("""WITH metrics AS (SELECT l.request_id,count(*) n,count(r.pos) hits,
-                sum(CASE WHEN r.pos<=10 THEN 1/log2(1+r.pos) ELSE 0 END) dcg
-                FROM labels l LEFT JOIN ranked r USING(request_id,item_id) GROUP BY l.request_id)
-                SELECT count(*) queries_with_targets,avg(hits/n) recall100,
-                avg(dcg/(SELECT sum(1/log2(1+i)) FROM range(1,least(n,10)+1) x(i))) ndcg10
-                FROM metrics""").fetchall())
+            report_metrics(db)
         else:
             for table, filename in [('requests','answer.csv'),('requests_extra','answer_extra.csv')]:
                 rows = db.sql(f"""SELECT q.request_id,coalesce(string_agg(r.item_id::VARCHAR,' '
